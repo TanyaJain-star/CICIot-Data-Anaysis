@@ -1,0 +1,14 @@
+# Dataset files
+data/raw/
+
+# Generated R data files
+data/*.rds
+outputs/*.rds
+
+# R temporary files
+.Rhistory
+.RData
+.Rproj.user/
+
+# Mac system files
+.DS_Store
