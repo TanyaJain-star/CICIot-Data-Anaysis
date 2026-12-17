@@ -1,10 +1,11 @@
 # ============================================================
-# app.R  -  IoT Sentinel: CICIoT2023 analytics dashboard (dark SOC theme)
+# app.R  -  CyberNova: CICIoT2023 analytics dashboard (dark SOC theme)
 # Needs: www/style.css, outputs/results.rds, data/sample.rds, data/label_counts.rds
 # Run:   shiny::runApp()
 # ============================================================
 library(shiny); library(bslib); library(dplyr); library(tidyr)
 library(DT); library(plotly)
+source("comparison_page.R")
 
 res    <- readRDS("outputs/results.rds")
 dat    <- readRDS("data/sample.rds")
@@ -53,10 +54,29 @@ theme <- bs_theme(version = 5, bg = "#0b0f17", fg = "#e6edf3", primary = "#1f6fe
                   secondary = "#6d5ef0", base_font = font_google("Inter"),
                   code_font = font_google("JetBrains Mono"))
 
+# ---------- navbar polish: vertical alignment of brand + tabs ----------
+nav_css <- "
+.navbar { border-bottom: 1px solid #1f2a37; min-height: 58px; }
+.navbar > .container-fluid, .navbar .navbar-collapse, .navbar .navbar-nav { align-items: center; }
+.navbar .navbar-brand { display: flex; align-items: center; margin-top: 0 !important; margin-bottom: 0 !important;
+  padding-top: 0; padding-bottom: 0; line-height: 1; }
+.navbar .brand { display: inline-flex; align-items: center; gap: .55rem; line-height: 1;
+  position: static !important; top: auto !important; transform: none !important;
+  margin-top: 0 !important; margin-bottom: 0 !important;
+  font-weight: 700; font-size: 1.15rem; letter-spacing: .02em; color: #e6edf3; }
+.navbar .brand .logo { display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+  position: static !important; top: auto !important; transform: none !important; margin: 0 !important; }
+.navbar .nav-link { display: flex; align-items: center; line-height: 1.2; font-size: .92rem; font-weight: 500;
+  padding: .55rem .95rem; color: #9fb0c3; border-bottom: 2px solid transparent; transition: color .15s, border-color .15s; }
+.navbar .nav-link:hover { color: #e6edf3; }
+.navbar .nav-link.active { color: #e6edf3; border-bottom-color: #22d3ee; }
+.navbar .pill-badge { display: inline-flex; align-items: center; line-height: 1; }
+"
+
 ui <- page_navbar(
-  title = tags$span(class = "brand", tags$span(class = "logo", "\U0001F6E1"), "IoT Sentinel"),
-  window_title = "IoT Sentinel | CICIoT2023", theme = theme, fillable = FALSE,
-  header = tags$head(tags$link(rel = "stylesheet", href = "style.css")),
+  title = tags$span(class = "brand", tags$span(class = "logo", "\U0001F6E1"), "CyberNova"),
+  window_title = "CyberNova | CICIoT2023", theme = theme, fillable = FALSE,
+  header = tags$head(tags$link(rel = "stylesheet", href = "style.css"), tags$style(HTML(nav_css))),
 
   # ================= 1. COMMAND CENTER =================
   nav_panel("Command Center",
@@ -78,6 +98,16 @@ ui <- page_navbar(
         div(class = "insight", uiOutput("insight"))),
       panel("Attack Landscape",
         plotlyOutput("p_donut", height = 400))),
+    if (!is.null(MC))
+      layout_columns(col_widths = c(7, 5), fill = FALSE, class = "mt-3",
+        panel("Model Benchmark", tag = "Same test set",
+          plotlyOutput("cc_bench", height = 300)),
+        panel("Benchmark Summary", tag = "Model Comparison",
+          div(class = "mini-stats",
+              div(div(class = "n c-cyan",   textOutput("cc_best", inline = TRUE)),   div(class = "l", "Best macro-F1")),
+              div(div(class = "n c-purple", textOutput("cc_rare", inline = TRUE)),   div(class = "l", "Rare-attack F1")),
+              div(div(class = "n c-white",  textOutput("cc_n", inline = TRUE)),      div(class = "l", "Models compared"))),
+          div(class = "insight", uiOutput("cc_insight")))),
     div(class = "mt-3",
       panel("Attack Labels & Detection Status", tag = "Full-dataset counts · sample recall",
             DTOutput("t_status")))
@@ -137,12 +167,16 @@ ui <- page_navbar(
         kpi("Accuracy", "m_acc", "m_acc_s", "c-cyan"),
         kpi("Macro-F1", "m_f1",  "m_f1_s",  "c-green"),
         kpi("Balanced accuracy", "m_ba", "m_ba_s", "c-purple")),
+      if (!is.null(MC))
+        div(class = "mt-3", div(class = "insight", uiOutput("m_rank_note"))),
       div(class = "mt-3", panel("Confusion matrix (test set)", plotlyOutput("p_cm", height = 760))),
       layout_columns(col_widths = c(6, 6), fill = FALSE, class = "mt-3",
         panel("Per-class precision / recall / F1", DTOutput("t_pc")),
         panel("Recall vs class size (full dataset)", plotlyOutput("p_rare", height = 420))),
       div(class = "mt-3", panel("Most confused attack pairs (label model)", DTOutput("t_conf"))))
   ),
+
+  comparison_ui(),
 
   # ================= 6. DATA EXPLORER =================
   nav_panel("Data Explorer",
@@ -160,6 +194,7 @@ ui <- page_navbar(
 )
 
 server <- function(input, output, session) {
+  comparison_server(input, output, session)
   mal   <- counts |> filter(category != "Benign")
   mcat  <- res$models$category
   mlab  <- res$models$label
@@ -228,6 +263,34 @@ server <- function(input, output, session) {
     datatable(d, escape = FALSE, rownames = FALSE, class = "hover",
               options = list(pageLength = 8, dom = "tp")) |> formatRound("Records (full dataset)", 0)
   })
+
+  # ---------- Model benchmark (from outputs/model_comparison.rds) ----------
+  mcS <- if (!is.null(MC)) MC$summary else NULL
+  if (!is.null(mcS)) {
+    output$cc_best <- renderText(sprintf("%.3f", max(mcS$macro_f1)))
+    output$cc_rare <- renderText(sprintf("%.3f", max(mcS$rare_macro_f1)))
+    output$cc_n    <- renderText(nrow(mcS))
+    output$cc_bench <- renderPlotly({
+      d <- mcS |> arrange(macro_f1) |> mutate(model = factor(model, model))
+      plot_ly(d, y = ~model, x = ~macro_f1, type = "bar", orientation = "h", name = "Macro-F1",
+              marker = list(color = "#22d3ee"), text = ~sprintf("%.3f", macro_f1), textposition = "outside",
+              hovertemplate = "%{y}<br>Macro-F1 %{x:.3f}<extra></extra>") |>
+        add_trace(x = ~rare_macro_f1, name = "Rare-class macro-F1", marker = list(color = "#6d5ef0"),
+                  text = ~sprintf("%.3f", rare_macro_f1), textposition = "outside",
+                  hovertemplate = "%{y}<br>Rare-class macro-F1 %{x:.3f}<extra></extra>") |>
+        dark() |> layout(barmode = "group", xaxis = list(title = "Score", range = c(0, 1.15)),
+                         yaxis = list(title = "", automargin = TRUE),
+                         legend = list(orientation = "h", y = 1.15))
+    })
+    output$cc_insight <- renderUI({
+      o <- mcS |> arrange(desc(macro_f1))
+      HTML(sprintf(paste0("<b>Benchmark:</b> <code>%s</code> leads on macro-F1 (%.3f) with a rare-attack F1 of %.3f. ",
+                          "The runner-up, <code>%s</code>, scores %.3f and %.3f. Accuracy alone would hide this gap, ",
+                          "so models are ranked on macro-F1. Full detail is in the <b>Model Comparison</b> tab."),
+                   o$model[1], o$macro_f1[1], o$rare_macro_f1[1],
+                   o$model[2], o$macro_f1[2], o$rare_macro_f1[2]))
+    })
+  }
 
   # ---------- 2. Attack analysis ----------
   output$p_attacks <- renderPlotly({
@@ -301,6 +364,14 @@ server <- function(input, output, session) {
   output$m_f1_s  <- renderUI(HTML("<span>every class counts equally</span>"))
   output$m_ba    <- renderText(sprintf("%.3f", ev()$balanced_accuracy))
   output$m_ba_s  <- renderUI(HTML("<span>mean per-class recall</span>"))
+  if (!is.null(mcS)) output$m_rank_note <- renderUI({
+    o   <- mcS |> arrange(desc(macro_f1))
+    pos <- match("Random Forest", o$model)
+    req(!is.na(pos))
+    HTML(sprintf(paste0("<b>Model context:</b> this page evaluates <code>Random Forest</code>, which ranked #%d of %d ",
+                        "models on macro-F1 in the side-by-side comparison. See the <b>Model Comparison</b> tab ",
+                        "for the other models."), pos, nrow(o)))
+  })
 
   output$p_cm <- renderPlotly({
     cm <- ev()$cm
